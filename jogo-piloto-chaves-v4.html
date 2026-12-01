@@ -1,0 +1,1188 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Piloto Pega-Chaves</title>
+<style>
+  /* Espaço livre da tela (descontando "notch" e barras do celular). Se o aparelho não tem, vale 0. */
+  :root {
+    --sw: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    --sh: calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  @supports (height: 100dvh) {      /* "dvh" = altura real visível, mesmo com a barra do navegador */
+    :root { --sh: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
+  }
+
+  /* A página fica escura e o jogo fica centralizado */
+  html, body { margin:0; height:100%; overflow:hidden; overscroll-behavior:none;
+               background: radial-gradient(ellipse at center, #1c2547 0%, #0a0d18 100%); }
+  body { display:flex; align-items:center; justify-content:center; user-select:none; -webkit-user-select:none;
+         -webkit-touch-callout:none; -webkit-tap-highlight-color:transparent; }
+
+  /* RESPONSIVIDADE: o jogo cresce até caber na tela (celular, tablet, computador ou TV),
+     sempre na proporção 16:9 (horizontal), sem cortar nada */
+  canvas {
+    width: min(var(--sw), calc(var(--sh) * 16 / 9));
+    aspect-ratio: 16 / 9;
+    display: block;
+    touch-action: none;   /* evita rolar a página ao arrastar o dedo */
+    background: #000;
+  }
+
+  /* Aviso que só aparece quando o aparelho está em pé (vertical) */
+  #aviso { display:none; position:fixed; top:6px; left:0; right:0; text-align:center;
+           color:#fc0; font:bold 14px sans-serif; text-shadow:0 0 4px #000; pointer-events:none; z-index:2; }
+  @media (orientation: portrait) { #aviso { display:block; } }
+</style>
+</head>
+<body>
+
+<div id="aviso">📱 Gire o aparelho para a horizontal para jogar melhor</div>
+<canvas id="tela" width="800" height="450"></canvas>
+
+<script>
+// =====================================================================
+// 1. PREPARAÇÃO
+// O jogo usa um "mundo" fixo de 800 x 450. O CSS estica esse mundo para
+// caber em qualquer tela, e as contas de toque/mouse são ajustadas.
+// =====================================================================
+var W = 800, H = 450;       // largura e altura do mundo
+var CHAO = 400;             // altura do chão
+var TOPO = 340;             // altura onde o veículo "começa" (para pegar itens)
+var tela = document.getElementById("tela");
+var pincel = tela.getContext("2d");   // o "pincel" que desenha na tela
+
+// Navegadores antigos não têm retângulo arredondado: criamos um "quebra-galho"
+if (!pincel.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h) { this.rect(x, y, w, h); };
+}
+
+// Deixa a imagem nítida em qualquer tela: quanto maior a tela (ou mais "pixels" ela tiver),
+// mais detalhes a gente desenha. O limite de ~4,5 milhões de pontos evita travar celular e TV.
+var MAX_PONTOS = 4500000;
+function ajustarTela() {
+  var r = tela.getBoundingClientRect();
+  var esc = (r.width / W) * (window.devicePixelRatio || 1);
+  esc = Math.min(esc, Math.sqrt(MAX_PONTOS / (W * H)));
+  esc = Math.max(1, esc);
+  var novoW = Math.round(W * esc), novoH = Math.round(H * esc);
+  if (tela.width != novoW || tela.height != novoH) { tela.width = novoW; tela.height = novoH; }
+  pincel.setTransform(novoW / W, 0, 0, novoH / H, 0, 0);
+}
+window.addEventListener("resize", ajustarTela);
+window.addEventListener("orientationchange", function () { setTimeout(ajustarTela, 250); });
+document.addEventListener("fullscreenchange", function () { setTimeout(ajustarTela, 100); });
+if (window.ResizeObserver) new ResizeObserver(ajustarTela).observe(tela);   // reage a qualquer mudança de tamanho
+ajustarTela();
+
+// Tela cheia (ótima em tablet, computador e TV). No celular Android também gira para horizontal.
+var podeTelaCheia = !!(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen);
+function alternarTelaCheia() {
+  try {
+    var el = document.documentElement;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+    } else {
+      var pedido = (el.requestFullscreen || el.webkitRequestFullscreen).call(el);
+      if (pedido && pedido.then) pedido.then(function () {
+        try { screen.orientation.lock("landscape").catch(function () {}); } catch (e) {}
+      }).catch(function () {});
+    }
+  } catch (e) {}
+}
+
+// =====================================================================
+// 2. PERSONAGENS E VEÍCULOS (preco = moedas para desbloquear no mercado)
+// topo: "capacete", "bone", "cabelo", "astro" ou "antena"
+// larg = largura do veículo (mais largo = mais fácil pegar, mas mais lento)
+// vel  = velocidade do veículo
+// =====================================================================
+var personagens = [
+  { nome: "Duda",  pele: "#f5c08a", topo: "capacete", corTopo: "#ffffff", detalhe: "#ff8800", roupa: "#3377cc", preco: 0 },
+  { nome: "Léo",   pele: "#8d5a3b", topo: "capacete", corTopo: "#22aa66", detalhe: "#ffffff", roupa: "#cc3333", preco: 0 },
+  { nome: "Mari",  pele: "#e8a87c", topo: "bone",     corTopo: "#ee44aa", detalhe: "#ffee00", roupa: "#663399", preco: 40 },
+  { nome: "Zeca",  pele: "#c68642", topo: "capacete", corTopo: "#ffcc00", detalhe: "#222222", roupa: "#22aa88", preco: 80 },
+  { nome: "Bia",   pele: "#f1c27d", topo: "cabelo",   corTopo: "#4a2c17", detalhe: "#ff5588", roupa: "#ff8844", preco: 120 },
+  { nome: "Théo",  pele: "#7b4a2d", topo: "bone",     corTopo: "#1f6fd1", detalhe: "#ffffff", roupa: "#2a3040", preco: 160 },
+  { nome: "Astro", pele: "#f0cfa6", topo: "astro",    corTopo: "#e8f4ff", detalhe: "#ffcc33", roupa: "#e8e8ee", preco: 220 },
+  { nome: "Zorg",  pele: "#7ddc6a", topo: "antena",   corTopo: "#555555", detalhe: "#ff4fd8", roupa: "#5a2a8a", preco: 300, antena: true }
+];
+var veiculos = [
+  { nome: "Carro veloz",     larg: 100, vel: 8,   cor: "#e03232", preco: 0 },
+  { nome: "Caminhão",        larg: 140, vel: 6,   cor: "#2a6fd6", preco: 0 },
+  { nome: "Buggy ligeiro",   larg: 80,  vel: 9.5, cor: "#ff8800", preco: 60 },
+  { nome: "Kombi",           larg: 122, vel: 7,   cor: "#2fb5a3", preco: 100 },
+  { nome: "Nave da Alegria", larg: 150, vel: 5.5, cor: "#ffe600", preco: 150 },
+  { nome: "Moto",            larg: 62,  vel: 11,  cor: "#7a3bd6", preco: 200 },
+  { nome: "Esportivo",       larg: 110, vel: 9,   cor: "#1fa2ff", preco: 260 },
+  { nome: "Trator",          larg: 130, vel: 6.5, cor: "#2e8b3a", preco: 340 }
+];
+
+// =====================================================================
+// 3. CENÁRIOS (um para cada fase). Cada um é uma lista de cores e de
+// camadas que passam em velocidades diferentes (efeito de profundidade).
+// =====================================================================
+var temas = [
+  { c1: "#3fa8f0", c2: "#cdeeff", astro: { x: 650, y: 90, r: 34, cor: "#fff4a0" }, nuvem: "#ffffff", chao: "#4a4d55",
+    camadas: [ { t: "predios", cor: "#9fb4cc", alt: 170, v: 10 }, { t: "predios", cor: "#6f89a8", alt: 120, v: 24 }, { t: "postes", cor: "#3a3f48", alt: 110, v: 60, tw: 240 } ] },
+  { c1: "#6cc7ff", c2: "#eafcd0", astro: { x: 200, y: 80, r: 32, cor: "#fff9b0" }, nuvem: "#ffffff", chao: "#4f8f3a",
+    camadas: [ { t: "morros", cor: "#9bdc78", alt: 130, v: 8 }, { t: "morros", cor: "#6fbe55", alt: 90, v: 18 }, { t: "arvores", cor: "#3f9a3f", alt: 80, v: 34 }, { t: "arbustos", cor: "#2f8a3a", alt: 16, v: 62, tw: 90, flores: true } ] },
+  { c1: "#7fd68a", c2: "#e2fbd2", astro: { x: 130, y: 80, r: 28, cor: "#fffbb0" }, nuvem: "#f4fff0", chao: "#2f6f3a", part: "folhas",
+    camadas: [ { t: "morros", cor: "#3f8f4f", alt: 170, v: 10 }, { t: "arvores", cor: "#1f6b35", alt: 130, v: 26 }, { t: "arvores", cor: "#14502a", alt: 100, v: 40 }, { t: "arbustos", cor: "#1c5a2a", alt: 18, v: 62, tw: 90 } ] },
+  { c1: "#ff7b3a", c2: "#ffd27a", astro: { x: 300, y: 285, r: 80, cor: "#fff0b0" }, nuvem: "#ffe0b0", chao: "#a85a28",
+    camadas: [ { t: "dunas", cor: "#d9833a", alt: 130, v: 10 }, { t: "dunas", cor: "#b9642a", alt: 90, v: 28 }, { t: "cactos", cor: "#3d8a43", alt: 60, v: 60, tw: 220 } ] },
+  { c1: "#27b6e8", c2: "#d6f6ff", astro: { x: 560, y: 70, r: 34, cor: "#fff27a" }, nuvem: "#ffffff", chao: "#e8d28a",
+    camadas: [ { t: "mar", cor: "#1b86c9", alt: 140 }, { t: "palmeiras", cor: "#2d9b4a", alt: 120, v: 30, tw: 220 } ] },
+  { c1: "#3b2a6b", c2: "#ff9a5a", astro: { x: 400, y: 300, r: 90, cor: "#ffd27a" }, nuvem: "#ff9ab0", chao: "#2c2030",
+    camadas: [ { t: "morros", cor: "#5a3a7a", alt: 200, v: 6 }, { t: "morros", cor: "#3b2556", alt: 140, v: 16 }, { t: "arvores", cor: "#24163a", alt: 90, v: 34 }, { t: "postes", cor: "#1a1226", alt: 110, v: 60, tw: 240 } ] },
+  { c1: "#2d3748", c2: "#6b7a90", astro: null, nuvem: "#3b4658", chao: "#2a2f38", part: "chuva", farois: true,
+    camadas: [ { t: "morros", cor: "#3d4a5c", alt: 170, v: 8 }, { t: "arvores", cor: "#1f3a2a", alt: 110, v: 30 }, { t: "arbustos", cor: "#1a2e22", alt: 18, v: 62, tw: 90 } ] },
+  { c1: "#9fb8d8", c2: "#eef6ff", astro: null, nuvem: "#ffffff", chao: "#f4f9ff", part: "neve",
+    camadas: [ { t: "morros", cor: "#7f98b8", alt: 220, v: 8, neve: true }, { t: "morros", cor: "#a3b8d4", alt: 140, v: 20, neve: true } ] },
+  { c1: "#0b1030", c2: "#2b3a7a", astro: { x: 650, y: 80, r: 30, cor: "#f4f4d8" }, estrelas: true, chao: "#2a2a35", farois: true,
+    camadas: [ { t: "predios", cor: "#1a2145", alt: 190, v: 12, janelas: true }, { t: "predios", cor: "#10162f", alt: 120, v: 30, janelas: true }, { t: "postes", cor: "#0a0d1c", alt: 110, v: 60, tw: 240, luz: true } ] },
+  { c1: "#12002b", c2: "#7a1fa2", astro: { x: 400, y: 250, r: 85, cor: "#ff4fd8" }, estrelas: true, chao: "#1a1030", farois: true,
+    camadas: [ { t: "predios", cor: "#1a0b3a", alt: 190, v: 12, janelas: true, jcor: "#41f0ff", neon: true }, { t: "predios", cor: "#2a0f5a", alt: 120, v: 30, janelas: true, jcor: "#ff4fd8", neon: true }, { t: "postes", cor: "#0a0614", alt: 110, v: 60, tw: 240, luz: true } ] },
+  { c1: "#000010", c2: "#1a0b3a", astro: { x: 600, y: 130, r: 65, cor: "#4a8fd7" }, estrelas: true, chao: "#888899", farois: true,
+    camadas: [ { t: "morros", cor: "#555566", alt: 90, v: 6 }, { t: "morros", cor: "#777788", alt: 55, v: 20 } ] },
+  { c1: "#2a0505", c2: "#e0481a", astro: null, chao: "#2b1410", part: "brasa", farois: true,
+    camadas: [ { t: "morros", cor: "#3a1010", alt: 260, v: 6 }, { t: "morros", cor: "#241010", alt: 130, v: 22 } ] }
+];
+
+// =====================================================================
+// 4. CONFIGURAÇÃO DAS FASES
+//  meta    = chaves para passar de fase       vel = velocidade de queda
+//  chance  = chance de nascer chave           pedras = chance de nascer pedra (raras!)
+//  balanco = quanto os itens balançam         grav = "peso" (1 = normal)
+//  ev      = SURPRESAS que podem acontecer durante a fase
+//  gelo    = chão escorregadio
+// =====================================================================
+var fases = [
+  { nome: "Cidade ensolarada",     meta: 8,  vel: 2.2, chance: 0.018, pedras: 0,     balanco: 0,  grav: 1,   ev: [] },
+  { nome: "Campo florido",         meta: 10, vel: 2.5, chance: 0.021, pedras: 0,     balanco: 20, grav: 1,   ev: ["chuvaMoedas"] },
+  { nome: "Floresta encantada",    meta: 12, vel: 2.8, chance: 0.024, pedras: 0,     balanco: 28, grav: 1,   ev: ["vento", "chuvaMoedas"] },
+  { nome: "Deserto ao entardecer", meta: 13, vel: 3.0, chance: 0.026, pedras: 0.003, balanco: 30, grav: 1,   ev: ["vento", "rajada"] },
+  { nome: "Praia ventania",        meta: 14, vel: 3.1, chance: 0.028, pedras: 0.003, balanco: 35, grav: 1,   ev: ["vento", "rajada", "chuvaMoedas"] },
+  { nome: "Pôr do sol na serra",   meta: 15, vel: 3.3, chance: 0.030, pedras: 0.004, balanco: 35, grav: 1,   ev: ["rajada", "turbo", "chuvaMoedas"] },
+  { nome: "Tempestade",            meta: 16, vel: 3.4, chance: 0.032, pedras: 0.004, balanco: 40, grav: 1,   ev: ["vento", "turbo", "neblina"], aviso: "TEMPESTADE: o vento muda a toda hora!" },
+  { nome: "Montanha gelada",       meta: 17, vel: 3.5, chance: 0.033, pedras: 0.005, balanco: 32, grav: 1,   ev: ["rajada", "turbo", "invertido"], gelo: true, aviso: "CHÃO DE GELO: você escorrega!" },
+  { nome: "Noite na cidade",       meta: 18, vel: 3.6, chance: 0.035, pedras: 0.005, balanco: 40, grav: 1,   ev: ["invertido", "vento", "chuvaMoedas", "turbo"] },
+  { nome: "Cidade neon",           meta: 20, vel: 3.8, chance: 0.038, pedras: 0.006, balanco: 45, grav: 1,   ev: ["invertido", "rajada", "turbo", "vento"] },
+  { nome: "Lua e estrelas",        meta: 22, vel: 3.8, chance: 0.040, pedras: 0.006, balanco: 70, grav: 0.7, ev: ["neblina", "turbo", "rajada", "invertido", "chuvaMoedas"], aviso: "POUCA GRAVIDADE: tudo flutua!" },
+  { nome: "Vulcão final",          meta: 26, vel: 4.1, chance: 0.045, pedras: 0.007, balanco: 50, grav: 1,   ev: ["vento", "rajada", "chuvaMoedas", "turbo", "invertido", "neblina"] }
+];
+
+// Nomes e duração (em "quadros") de cada surpresa
+var nomesEvento = { vento: "VENTO FORTE!", rajada: "CHUVA DE CHAVES!", chuvaMoedas: "CHUVA DE MOEDAS!",
+                    turbo: "TUDO MAIS RÁPIDO!", invertido: "COMANDOS INVERTIDOS!", neblina: "NEBLINA!" };
+var duracaoEvento = { vento: 300, rajada: 150, chuvaMoedas: 170, turbo: 240, invertido: 260, neblina: 300 };
+
+// =====================================================================
+// 5. VARIÁVEIS DO JOGO + MEMÓRIA DO APARELHO (guarda moedas e compras)
+// =====================================================================
+var VIDAS_MAX = 5;
+var salvo = {};
+try { salvo = JSON.parse(localStorage.getItem("pilotoChaves3") || "{}"); } catch (e) {}
+
+// posse = lista do que já foi comprado (os 2 primeiros de cada são de graça)
+var posse = { p: [0, 1], v: [0, 1] };
+if (salvo.posse) {
+  ["p", "v"].forEach(function (q) {
+    var tam = (q == "p") ? personagens.length : veiculos.length;
+    (salvo.posse[q] || []).forEach(function (i) { if (i < tam && posse[q].indexOf(i) < 0) posse[q].push(i); });
+  });
+}
+var pSel = (salvo.p >= 0 && posse.p.indexOf(salvo.p) >= 0) ? salvo.p : 0;   // personagem escolhido
+var vSel = (salvo.v >= 0 && posse.v.indexOf(salvo.v) >= 0) ? salvo.v : 0;   // veículo escolhido
+var faseSalva = (salvo.fase >= 0 && salvo.fase < fases.length) ? salvo.fase : 0;   // maior fase alcançada
+var moedas = salvo.moedas > 0 ? Math.floor(salvo.moedas) : 0;                      // dinheiro do jogador
+var somLigado = salvo.som !== false;
+
+function salvar() {
+  try {
+    localStorage.setItem("pilotoChaves3", JSON.stringify({ p: pSel, v: vSel, fase: faseSalva, moedas: moedas, posse: posse, som: somLigado }));
+  } catch (e) {}
+}
+
+var estado = "menu";       // menu, loja, intro, jogando, pausa, faseOk, fim, vitoria
+var aba = 0;               // aba do mercado: 0 = personagens, 1 = veículos
+var faseAtual = 0;
+var cenAnt = -1, fade = 0; // usados para misturar o cenário antigo com o novo
+var pontos = 0, pontosInicio = 0;
+var vidas = VIDAS_MAX;
+var chavesFase = 0;        // chaves pegas na fase
+var moedasFase = 0;        // moedas pegas na fase
+var bonusMoedas = 0;       // bônus ao terminar a fase
+var itens = [];            // chaves, moedas e pedras caindo
+var efeitos = [];          // textos que sobem (+10)
+var evento = null;         // surpresa em andamento
+var proxEvento = 0;        // contagem para a próxima surpresa
+var banner = { txt: "", resta: 0 };
+var tremor = 0;
+var animT = 0;             // relógio do jogo (segundos), usado nas animações
+var pilotoX = 350, velX = 0, alvoX = null;
+var teclaEsquerda = false, teclaDireita = false;
+
+// =====================================================================
+// 6. MÚSICA E SONS (criados pelo próprio navegador, sem arquivos!)
+// Cada número é uma nota (0 = silêncio). Duas músicas se alternam.
+// =====================================================================
+var audioCtx = null, passoMusica = 0;
+var songs = [
+  { m: [72,0,76,0,79,76,72,0, 74,0,77,0,81,77,74,0, 76,0,79,0,83,79,76,0, 74,76,77,79,77,76,74,0],
+    b: [48,0,48,0,53,0,53,0, 55,0,55,0,48,0,48,0, 45,0,45,0,50,0,50,0, 55,0,55,0,48,0,55,0] },
+  { m: [69,0,72,0,76,72,69,0, 67,0,71,0,74,71,67,0, 65,0,69,0,72,69,65,0, 67,69,71,72,71,69,67,0],
+    b: [45,0,45,0,52,0,52,0, 43,0,43,0,50,0,50,0, 41,0,41,0,48,0,48,0, 43,0,43,0,50,0,43,0] }
+];
+
+function freq(m) { return 440 * Math.pow(2, (m - 69) / 12); }   // número da nota -> frequência
+
+function tom(m, dur, tipo, vol) {
+  if (!audioCtx || !somLigado) return;
+  var o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  var t0 = audioCtx.currentTime;
+  o.type = tipo;
+  o.frequency.value = freq(m);
+  g.gain.setValueAtTime(vol, t0);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start(t0); o.stop(t0 + dur);
+}
+function arpejo(notas, intervalo) {            // toca várias notas em sequência
+  for (var i = 0; i < notas.length; i++) {
+    (function (n, k) { setTimeout(function () { tom(n, 0.18, "square", 0.06); }, k * intervalo); })(notas[i], i);
+  }
+}
+function tocarMusica() {                       // toca um passo da música e agenda o próximo
+  var parado = (estado == "menu" || estado == "loja");
+  var s = songs[parado ? 0 : faseAtual % 2];
+  var i = passoMusica % s.m.length;
+  if (!document.hidden && estado != "pausa") {
+    if (s.m[i]) tom(s.m[i], 0.18, "square", 0.03);
+    if (s.b[i]) tom(s.b[i], 0.3, "triangle", 0.07);
+    if (i % 2 == 0) tom(100, 0.03, "square", 0.012);   // tique-taque, como um chimbal
+  }
+  passoMusica++;
+  setTimeout(tocarMusica, parado ? 230 : Math.max(120, 230 - faseAtual * 9));   // fases altas = música mais rápida
+}
+function iniciarAudio() {                      // navegadores só liberam som depois de um toque/tecla
+  if (audioCtx) { if (audioCtx.state == "suspended") audioCtx.resume(); return; }
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+    tocarMusica();
+  } catch (e) {}
+}
+function alternarSom() { somLigado = !somLigado; salvar(); }
+
+// =====================================================================
+// 7. MERCADO E ESCOLHAS (comprar e trocar personagem/veículo)
+// q = 0 personagens, q = 1 veículos
+// =====================================================================
+function possui(q, i) { return posse[q == 0 ? "p" : "v"].indexOf(i) >= 0; }
+
+function equipar(q, i) {
+  if (q == 0) pSel = i; else vSel = i;
+  salvar();
+  tom(84, 0.08, "square", 0.05);
+}
+function mudar(q, d) {                         // setas do menu: passam só pelos itens que você já tem
+  var n = (q == 0) ? personagens.length : veiculos.length;
+  var i = (q == 0) ? pSel : vSel;
+  do { i = (i + d + n) % n; } while (!possui(q, i));
+  equipar(q, i);
+}
+function clicarCard(q, i) {                    // tocou em um item do mercado
+  var lista = (q == 0) ? personagens : veiculos;
+  var chave = (q == 0) ? "p" : "v";
+  if (possui(q, i)) { equipar(q, i); mostrarBanner("Equipado: " + lista[i].nome, 90); return; }
+  var preco = lista[i].preco;
+  if (moedas >= preco) {                       // tem dinheiro: compra e já equipa
+    moedas -= preco;
+    posse[chave].push(i);
+    equipar(q, i);
+    arpejo([84, 88, 91, 96], 70);
+    mostrarBanner("Comprado: " + lista[i].nome + "!", 120);
+  } else {
+    tom(40, 0.2, "sawtooth", 0.08);
+    mostrarBanner("Faltam " + (preco - moedas) + " moedas para " + lista[i].nome, 120);
+  }
+  salvar();
+}
+
+// =====================================================================
+// 8. FLUXO DO JOGO (menu, fases, telas)
+// =====================================================================
+function pausar() {
+  if (estado == "jogando") estado = "pausa";
+  else if (estado == "pausa") estado = "jogando";
+}
+function irMenu() { estado = "menu"; itens = []; evento = null; salvar(); }
+function irLoja() { estado = "loja"; }
+function iniciar(fase) {                       // começa uma partida na fase indicada
+  faseAtual = fase; pontos = 0; cenAnt = -1; fade = 0;
+  prepararFase();
+}
+function prepararFase() {                      // arruma tudo para a fase atual
+  itens = []; efeitos = [];
+  chavesFase = 0; moedasFase = 0;
+  vidas = VIDAS_MAX;                           // cada fase começa com todas as vidas
+  evento = null;
+  proxEvento = 200 + Math.random() * 200;
+  pontosInicio = pontos;                       // guarda os pontos para o caso de tentar de novo
+  velX = 0; alvoX = null;
+  pilotoX = W / 2 - veiculos[vSel].larg / 2;
+  faseSalva = Math.max(faseSalva, faseAtual);
+  salvar();
+  estado = "intro";
+}
+function comecarFase() {
+  estado = "jogando";
+  if (fases[faseAtual].aviso) mostrarBanner(fases[faseAtual].aviso, 200);
+}
+function proximaFase() { cenAnt = faseAtual; fade = 1; faseAtual++; prepararFase(); }   // o cenário muda!
+function tentarDeNovo() { pontos = pontosInicio; prepararFase(); }                        // continua na MESMA fase
+function mostrarBanner(txt, tempo) { banner.txt = txt; banner.resta = tempo; }
+
+// Um botão é um retângulo (centro x,y e tamanho w,h) com um texto e uma ação
+function btn(x, y, w, h, txt, acao, extra) {
+  var b = { x: x, y: y, w: w, h: h, txt: txt, acao: acao, cor: "#ffcc00", fonte: 22 };
+  for (var k in extra) b[k] = extra[k];
+  return b;
+}
+function botoes() {                            // lista de botões da tela atual
+  var b = [];
+  // Botões do canto: grandes o bastante para o dedo (44) em qualquer tela
+  b.push(btn(764, 26, 44, 44, "♪", alternarSom, { cor: "#ffffff", corte: !somLigado, fonte: 24 }));
+  if (estado == "jogando" || estado == "pausa") b.push(btn(714, 26, 44, 44, "II", pausar, { cor: "#ffffff", fonte: 20 }));
+  if (podeTelaCheia) b.push(btn(664, 26, 44, 44, "", alternarTelaCheia, { cor: "#ffffff", icone: "cheia" }));
+
+  if (estado == "menu") {
+    b.push(btn(200, 232, 50, 42, "◀", function () { mudar(0, -1); }, { cor: "#ffffff" }));
+    b.push(btn(600, 232, 50, 42, "▶", function () { mudar(0, 1); }, { cor: "#ffffff" }));
+    b.push(btn(200, 295, 50, 42, "◀", function () { mudar(1, -1); }, { cor: "#ffffff" }));
+    b.push(btn(600, 295, 50, 42, "▶", function () { mudar(1, 1); }, { cor: "#ffffff" }));
+    b.push(btn(400, 350, 320, 46, faseSalva > 0 ? "CONTINUAR (Fase " + (faseSalva + 1) + ")" : "JOGAR",
+               function () { iniciar(faseSalva); }, { principal: true, fonte: 24 }));
+    b.push(btn(400, 402, 220, 34, "MERCADO", irLoja, { cor: "#7be07b", fonte: 18 }));
+    if (faseSalva > 0) b.push(btn(705, 425, 170, 28, "Recomeçar do zero",
+               function () { faseSalva = 0; iniciar(0); }, { cor: "#cccccc", fonte: 14 }));
+  }
+  if (estado == "loja") {
+    b.push(btn(330, 62, 170, 32, "PERSONAGENS", function () { aba = 0; }, { cor: aba == 0 ? "#ffcc00" : "#b9b9c4", fonte: 16 }));
+    b.push(btn(515, 62, 170, 32, "VEÍCULOS",    function () { aba = 1; }, { cor: aba == 1 ? "#ffcc00" : "#b9b9c4", fonte: 16 }));
+    var n = (aba == 0) ? personagens.length : veiculos.length;
+    for (var i = 0; i < n; i++) {              // 4 cartões por fileira
+      (function (i) {
+        b.push(btn(118 + (i % 4) * 188, 170 + Math.floor(i / 4) * 150, 176, 140, "",
+                   function () { clicarCard(aba, i); }, { card: true, q: aba, i: i }));
+      })(i);
+    }
+    b.push(btn(400, 424, 200, 30, "VOLTAR", irMenu, { cor: "#cccccc", fonte: 16 }));
+  }
+  if (estado == "intro")   b.push(btn(400, 330, 300, 50, "LARGAR!", comecarFase, { principal: true, fonte: 26 }));
+  if (estado == "faseOk")  b.push(btn(400, 330, 320, 50, "PRÓXIMA FASE ▶", proximaFase, { principal: true }));
+  if (estado == "fim") {
+    b.push(btn(400, 320, 380, 50, "TENTAR A FASE " + (faseAtual + 1) + " DE NOVO", tentarDeNovo, { principal: true }));
+    b.push(btn(300, 385, 190, 38, "MERCADO", irLoja, { cor: "#7be07b", fonte: 18 }));
+    b.push(btn(500, 385, 190, 38, "MENU", irMenu, { cor: "#cccccc", fonte: 18 }));
+  }
+  if (estado == "vitoria") {
+    b.push(btn(400, 320, 300, 50, "JOGAR DE NOVO", function () { iniciar(0); }, { principal: true }));
+    b.push(btn(300, 385, 190, 38, "MERCADO", irLoja, { cor: "#7be07b", fonte: 18 }));
+    b.push(btn(500, 385, 190, 38, "MENU", irMenu, { cor: "#cccccc", fonte: 18 }));
+  }
+  if (estado == "pausa") {
+    b.push(btn(400, 300, 300, 50, "CONTINUAR", pausar, { principal: true }));
+    b.push(btn(400, 360, 200, 38, "MENU", irMenu, { cor: "#cccccc", fonte: 18 }));
+  }
+  return b;
+}
+
+// =====================================================================
+// 9. CONTROLES (teclado, mouse e toque)
+// =====================================================================
+function acionarPrincipal() {                  // ENTER ou ESPAÇO = botão principal da tela
+  var lista = botoes();
+  for (var i = 0; i < lista.length; i++) if (lista[i].principal) { lista[i].acao(); return; }
+}
+document.onkeydown = function (e) {
+  iniciarAudio();
+  var k = e.key;
+  if (k == "ArrowLeft"  || k == "a" || k == "A") { teclaEsquerda = true; alvoX = null; }
+  if (k == "ArrowRight" || k == "d" || k == "D") { teclaDireita = true;  alvoX = null; }
+  if (k == "Escape") { if (estado == "loja") irMenu(); else pausar(); }
+  if (k == "p" || k == "P") pausar();
+  if (k == "m" || k == "M") alternarSom();
+  if ((k == "f" || k == "F") && !e.repeat) alternarTelaCheia();
+  if (estado == "menu" && !e.repeat) {          // controle remoto de TV: setas trocam veículo e personagem
+    if (k == "ArrowLeft")  mudar(1, -1);
+    if (k == "ArrowRight") mudar(1, 1);
+    if (k == "ArrowUp")    mudar(0, -1);
+    if (k == "ArrowDown")  mudar(0, 1);
+  }
+  if ((k == "Enter" || k == " ") && !e.repeat) acionarPrincipal();
+  if (k == " " || k.indexOf("Arrow") == 0) e.preventDefault();
+};
+document.onkeyup = function (e) {
+  var k = e.key;
+  if (k == "ArrowLeft"  || k == "a" || k == "A") teclaEsquerda = false;
+  if (k == "ArrowRight" || k == "d" || k == "D") teclaDireita = false;
+};
+document.addEventListener("visibilitychange", function () { if (document.hidden && estado == "jogando") estado = "pausa"; });
+
+// Converte a posição do toque/mouse para o "mundo" do jogo (800 x 450)
+function posicao(e) {
+  var r = tela.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+function irPara(px) {                          // o veículo vai até a posição tocada
+  var larg = veiculos[vSel].larg;
+  alvoX = (evento && evento.tipo == "invertido") ? W - px - larg / 2 : px - larg / 2;
+}
+tela.onpointerdown = function (e) {
+  iniciarAudio();
+  var p = posicao(e), lista = botoes();
+  for (var i = 0; i < lista.length; i++) {     // tocou em algum botão?
+    var b = lista[i];
+    if (Math.abs(p.x - b.x) <= b.w / 2 && Math.abs(p.y - b.y) <= b.h / 2) { b.acao(); return; }
+  }
+  if (estado == "jogando") irPara(p.x);
+};
+tela.onpointermove = function (e) { if (estado == "jogando") irPara(posicao(e).x); };
+tela.oncontextmenu = function (e) { e.preventDefault(); };   // sem menu de "segurar o dedo"
+
+// =====================================================================
+// 10. ATUALIZAR (muda as posições a cada instante)
+// dt = quanto tempo passou (1 = um quadro a 60 por segundo). Assim o jogo
+// roda na mesma velocidade em celulares e monitores rápidos.
+// =====================================================================
+function criarItem(tipo) {
+  var f = fases[faseAtual];
+  itens.push({
+    tipo: tipo,                                // "chave", "moeda" ou "pedra"
+    baseX: 30 + Math.random() * (W - 60),
+    x: 0, y: -40,
+    vel: f.vel + Math.random() * 1.5,
+    balanco: Math.random() * f.balanco,
+    ouro: tipo == "chave" && faseAtual >= 2 && Math.random() < 0.08,    // chave diamante: vale mais!
+    grande: tipo == "moeda" && faseAtual >= 3 && Math.random() < 0.08,  // moeda grande: vale 5
+    alt: (tipo == "moeda") ? 26 : 38,          // altura do item (para a colisão)
+    giro: Math.random() * 6
+  });
+}
+
+function sortearEvento() {                     // a SURPRESA: escolhe um evento ao acaso
+  var f = fases[faseAtual];
+  var t = f.ev[Math.floor(Math.random() * f.ev.length)];
+  evento = { tipo: t, resta: duracaoEvento[t], dir: Math.random() < 0.5 ? -1 : 1 };
+  mostrarBanner("⚠ " + nomesEvento[t], 150);
+  tom(60, 0.3, "sawtooth", 0.08);
+}
+
+function atualizar(dt) {
+  var f = fases[faseAtual], v = veiculos[vSel];
+
+  // --- Surpresas ---
+  if (evento) {
+    evento.resta -= dt;
+    if (evento.resta <= 0) { evento = null; proxEvento = 300 + Math.random() * 300 - faseAtual * 15; }
+  } else if (f.ev.length > 0) {
+    proxEvento -= dt;
+    if (proxEvento <= 0) sortearEvento();
+  }
+  var tipoEv = evento ? evento.tipo : "";
+  var vento = (tipoEv == "vento") ? evento.dir * 2.2 : 0;
+  var fatorVel = (tipoEv == "turbo" ? 1.6 : 1) * f.grav;
+  var chanceChave = f.chance * (tipoEv == "rajada" ? 5 : 1);
+  var chanceMoeda = 0.011 * (tipoEv == "chuvaMoedas" ? 9 : 1);
+
+  // --- Movimento do veículo ---
+  var dir = (teclaDireita ? 1 : 0) - (teclaEsquerda ? 1 : 0);
+  if (tipoEv == "invertido") dir = -dir;
+  if (f.gelo) {                                // gelo: acelera devagar e escorrega
+    velX += dir * 0.5 * dt * (v.vel / 7);
+    velX *= Math.pow(0.95, dt);
+    pilotoX += velX * dt;
+  } else {
+    pilotoX += dir * v.vel * dt;
+  }
+  if (alvoX !== null) pilotoX += (alvoX - pilotoX) * Math.min(1, (f.gelo ? 0.06 : 0.4) * dt);
+  pilotoX += vento * dt;
+  if (pilotoX < 0) { pilotoX = 0; velX = 0; }
+  if (pilotoX > W - v.larg) { pilotoX = W - v.larg; velX = 0; }
+
+  // --- Nascem chaves, moedas e (poucas) pedras ---
+  if (Math.random() < chanceChave * dt) criarItem("chave");
+  if (Math.random() < chanceMoeda * dt) criarItem("moeda");
+  if (Math.random() < f.pedras * dt)    criarItem("pedra");
+
+  // --- Move os itens e confere colisões ---
+  for (var i = itens.length - 1; i >= 0; i--) {
+    var it = itens[i];
+    it.y += it.vel * fatorVel * dt;
+    it.baseX += vento * 0.5 * dt;
+    it.x = it.baseX + Math.sin(it.y / 30) * it.balanco;
+
+    if (it.y + it.alt > TOPO && it.x + 20 > pilotoX && it.x < pilotoX + v.larg) {   // encostou no veículo
+      if (it.tipo == "chave") {
+        var ganho = it.ouro ? 30 : 10;
+        pontos += ganho;
+        chavesFase += it.ouro ? 3 : 1;
+        efeitos.push({ x: it.x, y: it.y, txt: "+" + ganho, cor: it.ouro ? "#7ff" : "#ff0", vida: 45 });
+        if (it.ouro) arpejo([84, 88, 91], 60); else tom(88, 0.1, "square", 0.05);
+      } else if (it.tipo == "moeda") {
+        var valor = it.grande ? 5 : 1;
+        moedas += valor; moedasFase += valor; pontos += 2;
+        efeitos.push({ x: it.x, y: it.y, txt: "+" + valor + (it.grande ? " moedas" : ""), cor: "#ffd34d", vida: 40 });
+        tom(it.grande ? 96 : 91, 0.09, "square", 0.05);
+      } else {                                 // pedra
+        vidas--;
+        tremor = 14;
+        efeitos.push({ x: it.x, y: it.y, txt: "-1 ♥", cor: "#f55", vida: 45 });
+        tom(36, 0.3, "sawtooth", 0.12);
+      }
+      itens.splice(i, 1);
+    } else if (it.y + it.alt > CHAO + 6) {      // caiu no chão
+      if (it.tipo == "chave") {
+        vidas--;
+        efeitos.push({ x: it.x, y: CHAO - 30, txt: "-1 ♥", cor: "#f55", vida: 45 });
+        tom(48, 0.2, "triangle", 0.1);
+      }
+      itens.splice(i, 1);
+    }
+  }
+
+  // --- Textos que sobem e tremor da tela ---
+  for (var j = efeitos.length - 1; j >= 0; j--) {
+    efeitos[j].y -= 0.8 * dt; efeitos[j].vida -= dt;
+    if (efeitos[j].vida <= 0) efeitos.splice(j, 1);
+  }
+  if (tremor > 0) tremor = Math.max(0, tremor - dt);
+
+  // --- A situação do jogo mudou? ---
+  if (vidas <= 0) {
+    estado = "fim"; itens = []; evento = null;
+    salvar();
+    arpejo([60, 55, 50, 43], 150);
+  } else if (chavesFase >= f.meta) {
+    itens = []; evento = null;
+    pontos += 50;                              // bônus por passar de fase
+    bonusMoedas = 10 + faseAtual * 2;
+    moedas += bonusMoedas;
+    if (faseAtual == fases.length - 1) {
+      estado = "vitoria"; faseSalva = 0;
+      arpejo([72, 76, 79, 84, 79, 84, 88, 91], 140);
+    } else {
+      estado = "faseOk";
+      arpejo([72, 76, 79, 84], 120);
+    }
+    salvar();
+  }
+}
+
+// =====================================================================
+// 11. DESENHO: ferramentas simples usadas em tudo
+// =====================================================================
+function matiz(hex, k) {                       // clareia (k > 0) ou escurece (k < 0) uma cor "#rrggbb"
+  if (hex.length == 4) hex = "#" + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3];
+  var n = parseInt(hex.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+  var alvo = (k < 0) ? 0 : 255, a = Math.abs(k);
+  return "rgb(" + Math.round(r + (alvo - r) * a) + "," + Math.round(g + (alvo - g) * a) + "," + Math.round(b + (alvo - b) * a) + ")";
+}
+function rgba(hex, a) {                        // cor com transparência
+  var n = parseInt(hex.slice(1), 16);
+  return "rgba(" + (n >> 16) + "," + ((n >> 8) & 255) + "," + (n & 255) + "," + a + ")";
+}
+function grad(x, y, w, h, c1, c2) {            // degradê de cima para baixo
+  var g = pincel.createLinearGradient(0, y, 0, y + h);
+  g.addColorStop(0, c1); g.addColorStop(1, c2);
+  return g;
+}
+function caixa(x, y, w, h, c1, c2, r) {        // retângulo arredondado com degradê (dá volume!)
+  pincel.fillStyle = grad(x, y, w, h, c1, c2);
+  pincel.beginPath(); pincel.roundRect(x, y, w, h, r || 0); pincel.fill();
+}
+function circulo(x, y, r) { pincel.beginPath(); pincel.arc(x, y, r, 0, 6.2832); pincel.fill(); }
+
+// Escreve um texto (alinh: "center", "left" ou "right")
+function texto(s, x, y, tam, cor, alinh, fino) {
+  pincel.font = (fino ? "" : "bold ") + tam + "px sans-serif";
+  pincel.fillStyle = cor;
+  pincel.textAlign = alinh || "center";
+  pincel.textBaseline = "middle";
+  pincel.fillText(s, x, y);
+}
+function textoSombra(s, x, y, tam, cor) { texto(s, x + 2, y + 3, tam, "rgba(0,0,0,0.6)"); texto(s, x, y, tam, cor); }
+
+// ---------- Moeda, chave e pedra ----------
+function moedaForma(cx, cy, r, s) {            // s = largura da moeda (1 = de frente, pequeno = de lado)
+  pincel.save(); pincel.translate(cx, cy); pincel.scale(s, 1);
+  pincel.fillStyle = grad(-r, -r, 2 * r, 2 * r, "#fff1a8", "#d9961a");
+  circulo(0, 0, r);
+  pincel.strokeStyle = "#a86c0c"; pincel.lineWidth = 2;
+  pincel.beginPath(); pincel.arc(0, 0, r - 3, 0, 6.2832); pincel.stroke();
+  texto("$", 0, 1, r * 1.1, "#a86c0c");
+  pincel.restore();
+}
+function icMoeda(x, y, r) { moedaForma(x, y, r, 1); }
+function desenharMoeda(x, y, grande, giro) {
+  var r = grande ? 15 : 12;
+  if (grande) {                                // brilho em volta da moeda grande
+    var h = pincel.createRadialGradient(x + 12, y + 12, 2, x + 12, y + 12, 30);
+    h.addColorStop(0, "rgba(255,220,80,0.55)"); h.addColorStop(1, "rgba(255,220,80,0)");
+    pincel.fillStyle = h; circulo(x + 12, y + 12, 30);
+  }
+  moedaForma(x + 12, y + 12, r, Math.max(0.2, Math.abs(Math.cos(animT * 4 + giro))));   // gira!
+}
+function desenharChave(x, y, ouro) {
+  var c1 = ouro ? "#b8ffff" : "#ffe680", c2 = ouro ? "#1fb0d0" : "#d49a00";
+  if (ouro) {                                  // chave diamante brilha
+    var h = pincel.createRadialGradient(x + 10, y + 19, 2, x + 10, y + 19, 32);
+    h.addColorStop(0, "rgba(120,255,255,0.5)"); h.addColorStop(1, "rgba(120,255,255,0)");
+    pincel.fillStyle = h; circulo(x + 10, y + 19, 32);
+  }
+  pincel.fillStyle = grad(x, y, 20, 38, c1, c2);
+  pincel.beginPath();                          // argola com furo no meio
+  pincel.arc(x + 10, y + 10, 10, 0, 6.2832);
+  pincel.moveTo(x + 14, y + 10); pincel.arc(x + 10, y + 10, 4, 0, 6.2832);
+  pincel.fill("evenodd");
+  caixa(x + 8, y + 18, 4, 20, c1, c2, 1);      // haste
+  caixa(x + 12, y + 29, 7, 4, c1, c2, 1);      // dentes
+  caixa(x + 12, y + 35, 5, 3, c1, c2, 1);
+  pincel.fillStyle = "rgba(255,255,255,0.8)"; circulo(x + 6, y + 6, 2);   // reflexo
+}
+function desenharPedra(x, y, rot) {
+  var raios = [13, 11, 14, 12, 13, 10, 14, 12];
+  pincel.save(); pincel.translate(x + 10, y + 25); pincel.rotate(rot);
+  pincel.beginPath();
+  for (var k = 0; k < 8; k++) {
+    var a = k * Math.PI / 4;
+    if (k == 0) pincel.moveTo(Math.cos(a) * raios[k], Math.sin(a) * raios[k]);
+    else pincel.lineTo(Math.cos(a) * raios[k], Math.sin(a) * raios[k]);
+  }
+  pincel.closePath();
+  var g = pincel.createRadialGradient(-4, -5, 2, 0, 0, 15);
+  g.addColorStop(0, "#b4b4bc"); g.addColorStop(1, "#4c4c55");
+  pincel.fillStyle = g; pincel.fill();
+  pincel.strokeStyle = "#33333a"; pincel.lineWidth = 1.5; pincel.stroke();
+  pincel.fillStyle = "rgba(255,255,255,0.3)"; circulo(-4, -5, 3);
+  pincel.restore();
+}
+
+// ---------- Personagem (cx,cy = centro da cabeça; s = tamanho) ----------
+function desenharPersonagem(cx, cy, p, s) {
+  caixa(cx - 8 * s, cy + 8 * s, 16 * s, 14 * s, matiz(p.roupa, 0.2), matiz(p.roupa, -0.25), 3 * s);   // corpo
+  if (p.topo == "cabelo") { pincel.fillStyle = p.corTopo; circulo(cx, cy - 1 * s, 11.5 * s); }          // cabelo atrás
+  var g = pincel.createRadialGradient(cx - 3 * s, cy - 3 * s, 1, cx, cy, 11 * s);
+  g.addColorStop(0, matiz(p.pele, 0.25)); g.addColorStop(1, p.pele);
+  pincel.fillStyle = g; circulo(cx, cy, 10 * s);                                                         // rosto
+  if (p.antena) {                              // alienígena: olhão e antenas
+    pincel.fillStyle = "#111"; pincel.beginPath(); pincel.ellipse(cx + 4 * s, cy - 1 * s, 3.2 * s, 4.6 * s, 0, 0, 6.2832); pincel.fill();
+    pincel.fillStyle = "#fff"; circulo(cx + 5 * s, cy - 3 * s, 1 * s);
+    pincel.strokeStyle = p.corTopo; pincel.lineWidth = 1.5 * s;
+    pincel.beginPath(); pincel.moveTo(cx - 4 * s, cy - 9 * s); pincel.lineTo(cx - 8 * s, cy - 18 * s);
+    pincel.moveTo(cx + 4 * s, cy - 9 * s); pincel.lineTo(cx + 8 * s, cy - 18 * s); pincel.stroke();
+    pincel.fillStyle = p.detalhe; circulo(cx - 8 * s, cy - 18 * s, 2.5 * s); circulo(cx + 8 * s, cy - 18 * s, 2.5 * s);
+  } else {                                     // olho e sorriso
+    pincel.fillStyle = "#222"; circulo(cx + 4 * s, cy - 1 * s, 1.6 * s);
+    pincel.strokeStyle = "#7a2a2a"; pincel.lineWidth = 1 * s;
+    pincel.beginPath(); pincel.arc(cx + 3 * s, cy + 3 * s, 3 * s, 0.2, 2.2); pincel.stroke();
+  }
+  if (p.topo == "capacete") {
+    pincel.fillStyle = grad(cx, cy - 12 * s, 1, 12 * s, matiz(p.corTopo, 0.3), p.corTopo);
+    pincel.beginPath(); pincel.arc(cx, cy, 11.5 * s, Math.PI, 2 * Math.PI); pincel.fill();
+    pincel.fillStyle = p.detalhe; pincel.fillRect(cx - 11 * s, cy - 7 * s, 22 * s, 2.5 * s);              // faixa
+    caixa(cx + 1 * s, cy - 4 * s, 10 * s, 5 * s, "#2a3d52", "#0a1018", 2 * s);                           // viseira
+  } else if (p.topo == "bone") {
+    pincel.fillStyle = p.corTopo;
+    pincel.beginPath(); pincel.arc(cx, cy, 11 * s, Math.PI, 2 * Math.PI); pincel.fill();
+    pincel.fillStyle = matiz(p.corTopo, -0.3); pincel.fillRect(cx + 2 * s, cy - 3 * s, 14 * s, 3 * s);   // aba
+    pincel.fillStyle = p.detalhe; circulo(cx, cy - 11 * s, 2 * s);
+  } else if (p.topo == "cabelo") {
+    pincel.fillStyle = p.corTopo;
+    pincel.beginPath(); pincel.arc(cx, cy, 10.5 * s, Math.PI, 2 * Math.PI); pincel.fill();
+    pincel.fillRect(cx - 11 * s, cy - 2 * s, 5 * s, 14 * s);                                             // mecha de lado
+    pincel.fillStyle = p.detalhe; circulo(cx - 7 * s, cy - 7 * s, 2.5 * s);                              // presilha
+  } else if (p.topo == "astro") {
+    pincel.fillStyle = "rgba(200,230,255,0.28)"; circulo(cx, cy, 13.5 * s);
+    pincel.strokeStyle = p.corTopo; pincel.lineWidth = 2.5 * s;
+    pincel.beginPath(); pincel.arc(cx, cy, 13.5 * s, 0, 6.2832); pincel.stroke();
+    pincel.strokeStyle = p.detalhe; pincel.lineWidth = 1.5 * s;
+    pincel.beginPath(); pincel.arc(cx, cy, 11 * s, 3.6, 4.6); pincel.stroke();                           // reflexo dourado
+  }
+}
+
+// ---------- Roda com raios que giram ----------
+function roda(cx, cy, r) {
+  pincel.fillStyle = "#0b0b10"; circulo(cx, cy, r + 2.5);     // "caixa" da roda na lataria
+  pincel.fillStyle = "#17171d"; circulo(cx, cy, r);           // pneu
+  pincel.fillStyle = grad(cx, cy - r, 1, 2 * r, "#e6ebf0", "#7d858f"); circulo(cx, cy, r * 0.62);   // aro
+  pincel.strokeStyle = "#5d646d"; pincel.lineWidth = 1.5;
+  for (var k = 0; k < 5; k++) {
+    var a = animT * 12 + k * 1.2566;
+    pincel.beginPath(); pincel.moveTo(cx, cy); pincel.lineTo(cx + Math.cos(a) * r * 0.58, cy + Math.sin(a) * r * 0.58); pincel.stroke();
+  }
+  pincel.fillStyle = "#3a3f46"; circulo(cx, cy, r * 0.16);
+}
+
+// =====================================================================
+// 12. CENÁRIO (camadas, céu, chão e clima)
+// =====================================================================
+function camada(L, t) {                        // uma camada de fundo que corre para o lado
+  if (L.t == "mar") {
+    var topo = CHAO - L.alt;
+    pincel.fillStyle = grad(0, topo, W, L.alt, matiz(L.cor, 0.3), matiz(L.cor, -0.25));
+    pincel.fillRect(0, topo, W, L.alt);
+    pincel.fillStyle = "rgba(255,255,255,0.4)";
+    for (var j = 0; j < 14; j++) {             // ondinhas que se mexem
+      var wx = ((j * 70 - t * 40) % 980 + 980) % 980 - 90;
+      pincel.fillRect(wx, topo + 14 + (j % 4) * ((L.alt - 20) / 4), 34, 3);
+    }
+    return;
+  }
+  var tw = L.tw || 120, desloc = t * L.v, base = Math.floor(desloc / tw), sub = desloc % tw;
+  for (var k = -1; k <= W / tw + 1; k++) {
+    var n = k + base, x = k * tw - sub;
+    var h = L.alt * (0.55 + 0.45 * Math.abs(Math.sin(n * 12.9898)));   // altura "aleatória" mas sempre igual
+
+    if (L.t == "predios") {
+      pincel.fillStyle = grad(x, CHAO - h, tw - 10, h, matiz(L.cor, 0.18), L.cor);
+      pincel.fillRect(x, CHAO - h, tw - 10, h);
+      pincel.fillStyle = "rgba(0,0,0,0.15)"; pincel.fillRect(x + tw - 24, CHAO - h, 14, h);     // lado na sombra
+      pincel.fillStyle = matiz(L.cor, -0.25); pincel.fillRect(x + 20, CHAO - h - 8, 6, 8);      // caixa d'água
+      if (L.neon) { pincel.strokeStyle = (n % 2) ? "#ff4fd8" : "#41f0ff"; pincel.lineWidth = 2; pincel.strokeRect(x, CHAO - h, tw - 10, h); }
+      for (var r = 0, wy = CHAO - h + 10; wy < CHAO - 20; r++, wy += 22) {      // janelas
+        for (var c = 0, wx2 = x + 10; wx2 < x + tw - 30; c++, wx2 += 22) {
+          var acesa = Math.sin(n * 7 + r * 3.1 + c * 1.7) > 0;
+          if (L.janelas) pincel.fillStyle = acesa ? (L.jcor || "#ffe27a") : "rgba(0,0,0,0.25)";
+          else pincel.fillStyle = "rgba(255,255,255,0.2)";
+          pincel.fillRect(wx2, wy, 10, 12);
+        }
+      }
+    } else if (L.t == "morros") {
+      pincel.fillStyle = L.cor;
+      pincel.beginPath(); pincel.moveTo(x - 20, CHAO); pincel.lineTo(x + tw / 2, CHAO - h); pincel.lineTo(x + tw + 20, CHAO); pincel.fill();
+      pincel.fillStyle = "rgba(0,0,0,0.18)";                                                    // lado na sombra
+      pincel.beginPath(); pincel.moveTo(x + tw / 2, CHAO - h); pincel.lineTo(x + tw + 20, CHAO); pincel.lineTo(x + tw / 2, CHAO); pincel.fill();
+      if (L.neve) {
+        pincel.fillStyle = "#ffffff";
+        pincel.beginPath(); pincel.moveTo(x + tw / 2, CHAO - h);
+        pincel.lineTo(x + tw / 2 - 0.28 * (tw / 2 + 20), CHAO - h + 0.28 * h);
+        pincel.lineTo(x + tw / 2 + 0.28 * (tw / 2 + 20), CHAO - h + 0.28 * h); pincel.fill();
+      }
+    } else if (L.t == "dunas") {
+      pincel.fillStyle = L.cor;
+      pincel.beginPath(); pincel.ellipse(x + tw / 2, CHAO, tw * 0.7, h, 0, Math.PI, 2 * Math.PI); pincel.fill();
+      pincel.fillStyle = matiz(L.cor, 0.15);
+      pincel.beginPath(); pincel.ellipse(x + tw / 2 - 12, CHAO, tw * 0.5, h * 0.85, 0, Math.PI, 2 * Math.PI); pincel.fill();
+    } else if (L.t == "arvores") {
+      pincel.fillStyle = "#5b3a1e"; pincel.fillRect(x + tw / 2 - 4, CHAO - h * 0.5, 8, h * 0.5);
+      pincel.fillStyle = L.cor;               circulo(x + tw / 2, CHAO - h * 0.58, h * 0.36);
+      pincel.fillStyle = matiz(L.cor, -0.2);  circulo(x + tw / 2 + h * 0.12, CHAO - h * 0.5, h * 0.26);
+      pincel.fillStyle = matiz(L.cor, 0.2);   circulo(x + tw / 2 - h * 0.12, CHAO - h * 0.65, h * 0.2);
+    } else if (L.t == "palmeiras") {
+      var bx = x + tw / 2, topY = CHAO - h;
+      pincel.strokeStyle = "#7a5230"; pincel.lineWidth = 6;
+      pincel.beginPath(); pincel.moveTo(bx, CHAO); pincel.quadraticCurveTo(bx + 14, CHAO - h / 2, bx + 6, topY); pincel.stroke();
+      pincel.strokeStyle = L.cor; pincel.lineWidth = 5;
+      for (var a = 0; a < 6; a++) {            // folhas
+        var ang = -2.9 + a * 0.5;
+        pincel.beginPath(); pincel.moveTo(bx + 6, topY);
+        pincel.quadraticCurveTo(bx + 6 + Math.cos(ang) * 20, topY + Math.sin(ang) * 20 - 8, bx + 6 + Math.cos(ang) * 38, topY + Math.sin(ang) * 14 + 14);
+        pincel.stroke();
+      }
+    } else if (L.t == "cactos") {
+      var cx = x + tw / 2;
+      pincel.fillStyle = L.cor;
+      pincel.beginPath(); pincel.roundRect(cx - 6, CHAO - h, 12, h, 6); pincel.fill();
+      pincel.beginPath(); pincel.roundRect(cx - 22, CHAO - h * 0.6, 16, 8, 4); pincel.fill();
+      pincel.beginPath(); pincel.roundRect(cx - 22, CHAO - h * 0.6 - 14, 8, 20, 4); pincel.fill();
+      pincel.beginPath(); pincel.roundRect(cx + 6, CHAO - h * 0.45, 16, 8, 4); pincel.fill();
+      pincel.beginPath(); pincel.roundRect(cx + 14, CHAO - h * 0.45 - 12, 8, 18, 4); pincel.fill();
+    } else if (L.t == "arbustos") {
+      var rr = L.alt;
+      pincel.fillStyle = L.cor;               circulo(x + 20, CHAO - rr * 0.5, rr * 0.8); circulo(x + 38, CHAO - rr * 0.7, rr); circulo(x + 56, CHAO - rr * 0.5, rr * 0.75);
+      pincel.fillStyle = matiz(L.cor, 0.2);   circulo(x + 34, CHAO - rr * 0.9, rr * 0.5);
+      if (L.flores) {
+        var fl = ["#ff6fa8", "#ffe24d", "#ffffff"];
+        for (var q = 0; q < 5; q++) { pincel.fillStyle = fl[(n + q) % 3]; circulo(x + 14 + q * 11, CHAO - rr * (0.4 + (q % 3) * 0.35), 2.6); }
+      }
+    } else if (L.t == "postes") {
+      var px = x + tw / 2, py = CHAO - L.alt;
+      pincel.fillStyle = L.cor; pincel.fillRect(px, py, 5, L.alt); pincel.fillRect(px, py, 22, 4);
+      pincel.fillStyle = L.luz ? "#fff3b0" : "#cfd3d8"; pincel.fillRect(px + 14, py + 4, 10, 4);
+      if (L.luz) {                             // luz do poste
+        var gl = pincel.createRadialGradient(px + 19, py + 8, 2, px + 19, py + 8, 70);
+        gl.addColorStop(0, "rgba(255,240,170,0.45)"); gl.addColorStop(1, "rgba(255,240,170,0)");
+        pincel.fillStyle = gl; circulo(px + 19, py + 8, 70);
+      }
+    }
+  }
+}
+
+function cenario(i, t) {                       // desenha o cenário completo do tema i
+  var c = temas[i];
+  pincel.fillStyle = grad(0, 0, W, CHAO, c.c1, c.c2);
+  pincel.fillRect(0, 0, W, CHAO);
+  if (c.estrelas) {                            // estrelas que piscam
+    pincel.fillStyle = "#ffffff";
+    for (var s = 0; s < 60; s++) circulo((s * 97.3) % W, (s * 53.7) % 260, 0.8 + (s % 2) * (0.5 + 0.5 * Math.sin(t * 2 + s)));
+  }
+  if (c.astro) {                               // sol/lua/planeta com brilho em volta
+    var a = c.astro;
+    var h = pincel.createRadialGradient(a.x, a.y, a.r * 0.6, a.x, a.y, a.r * 3);
+    h.addColorStop(0, rgba(a.cor, 0.5)); h.addColorStop(1, rgba(a.cor, 0));
+    pincel.fillStyle = h; circulo(a.x, a.y, a.r * 3);
+    pincel.fillStyle = grad(a.y - a.r, a.y - a.r, 1, a.r * 2, matiz(a.cor, 0.35), a.cor); circulo(a.x, a.y, a.r);
+  }
+  if (c.nuvem) {                               // nuvens passando
+    pincel.fillStyle = rgba(c.nuvem, 0.85);
+    for (var k = 0; k < 6; k++) {
+      var cx = (((k * 190 - t * (6 + k * 2)) % (W + 240)) + (W + 240)) % (W + 240) - 120;
+      var cy = 45 + (k * 53) % 120, sc = 0.8 + (k % 3) * 0.25;
+      circulo(cx, cy, 16 * sc); circulo(cx + 18 * sc, cy - 8 * sc, 20 * sc); circulo(cx + 40 * sc, cy, 17 * sc); circulo(cx + 20 * sc, cy + 6 * sc, 18 * sc);
+    }
+  }
+  for (var m = 0; m < c.camadas.length; m++) camada(c.camadas[m], t);
+
+  pincel.fillStyle = grad(0, CHAO, W, H - CHAO, c.chao, matiz(c.chao, -0.4));   // chão
+  pincel.fillRect(0, CHAO, W, H - CHAO);
+  pincel.fillStyle = "rgba(255,255,255,0.2)"; pincel.fillRect(0, CHAO, W, 2);
+  pincel.fillStyle = "rgba(255,255,255,0.45)";                                   // faixas correndo
+  for (var d = -1; d < W / 80 + 1; d++) pincel.fillRect(d * 80 - (t * 160) % 80, CHAO + 26, 40, 4);
+
+  if (c.part == "neve") {
+    pincel.fillStyle = "#ffffff";
+    for (var q = 0; q < 70; q++) circulo(((q * 83.1 + Math.sin(t + q) * 18) % W + W) % W, (q * 37.7 + t * (50 + (q % 4) * 15)) % CHAO, 2);
+  } else if (c.part == "brasa") {
+    pincel.fillStyle = "#ffb347";
+    for (var r = 0; r < 50; r++) circulo((r * 61 + Math.sin(t + r) * 14 + W) % W, CHAO - (r * 29 + t * (40 + (r % 3) * 20)) % CHAO, 2);
+  } else if (c.part == "folhas") {
+    for (var f = 0; f < 25; f++) {
+      pincel.fillStyle = (f % 2) ? "#e8b04a" : "#8bd45a";
+      circulo(((f * 71 + Math.sin(t + f) * 30 + t * 20) % W + W) % W, (f * 43 + t * (30 + (f % 3) * 10)) % CHAO, 2.5);
+    }
+  } else if (c.part == "chuva") {
+    pincel.strokeStyle = "rgba(200,220,255,0.5)"; pincel.lineWidth = 1.2;
+    pincel.beginPath();
+    for (var g = 0; g < 90; g++) {
+      var gx = (g * 53.3 + t * 120) % W, gy = (g * 29.1 + t * 600 * (0.8 + (g % 3) * 0.2)) % CHAO;
+      pincel.moveTo(gx, gy); pincel.lineTo(gx - 6, gy + 14);
+    }
+    pincel.stroke();
+    if (Math.sin(t * 1.3) > 0.99) { pincel.fillStyle = "rgba(255,255,255,0.25)"; pincel.fillRect(0, 0, W, H); }   // relâmpago
+  }
+}
+
+// =====================================================================
+// 13. VEÍCULOS (x = lado esquerdo, b = linha do chão, p = personagem que dirige)
+// =====================================================================
+function desenharVeiculo(i, x, b, p) {
+  var v = veiculos[i], cor = v.cor;
+  pincel.fillStyle = "rgba(0,0,0,0.3)";                                       // sombra no chão
+  pincel.beginPath(); pincel.ellipse(x + v.larg / 2, b + 1, v.larg * 0.55, 5, 0, 0, 6.2832); pincel.fill();
+
+  if (i == 0) {                                                               // CARRO VELOZ
+    desenharPersonagem(x + 46, b - 46, p, 1);
+    caixa(x, b - 32, 100, 18, matiz(cor, 0.3), matiz(cor, -0.3), 6);
+    caixa(x + 64, b - 38, 36, 10, matiz(cor, 0.3), cor, 4);
+    pincel.fillStyle = "#222"; pincel.fillRect(x + 3, b - 46, 3, 14);          // aerofólio
+    caixa(x - 3, b - 48, 16, 4, "#333", "#000", 1);
+    pincel.fillStyle = "rgba(190,230,255,0.75)";                              // para-brisa
+    pincel.beginPath(); pincel.moveTo(x + 56, b - 32); pincel.lineTo(x + 62, b - 44); pincel.lineTo(x + 66, b - 44); pincel.lineTo(x + 70, b - 32); pincel.fill();
+    pincel.fillStyle = "rgba(255,255,255,0.9)"; pincel.fillRect(x + 8, b - 26, 52, 3);
+    pincel.fillStyle = "#fff7a0"; circulo(x + 98, b - 26, 3);
+    pincel.fillStyle = "#ff2020"; pincel.fillRect(x, b - 28, 3, 5);
+    roda(x + 22, b - 11, 11); roda(x + 78, b - 11, 11);
+
+  } else if (i == 1) {                                                        // CAMINHÃO
+    caixa(x, b - 64, 90, 44, "#f6f6fb", "#c3c7d3", 3);                        // carga
+    caixa(x, b - 42, 90, 6, "#ee3333", "#aa1111", 0);
+    caixa(x + 92, b - 52, 46, 34, matiz(cor, 0.3), matiz(cor, -0.3), 5);      // cabine
+    caixa(x + 104, b - 47, 30, 17, "#dff2ff", "#8fbbe0", 3);                  // janela
+    desenharPersonagem(x + 121, b - 38, p, 0.55);
+    caixa(x, b - 20, 138, 6, "#34343c", "#18181c", 1);                        // chassi
+    caixa(x + 94, b - 76, 5, 26, "#777777", "#444444", 1);                    // escapamento
+    pincel.fillStyle = "#fff7a0"; circulo(x + 136, b - 26, 3);
+    roda(x + 22, b - 11, 11); roda(x + 62, b - 11, 11); roda(x + 112, b - 11, 11);
+
+  } else if (i == 2) {                                                        // BUGGY
+    desenharPersonagem(x + 40, b - 44, p, 0.9);
+    caixa(x + 2, b - 34, 12, 8, "#333333", "#111111", 2);                     // motor
+    caixa(x + 6, b - 28, 68, 12, matiz(cor, 0.3), matiz(cor, -0.3), 5);
+    caixa(x + 58, b - 34, 22, 8, matiz(cor, 0.3), cor, 3);
+    pincel.strokeStyle = "#2a2a30"; pincel.lineWidth = 3;                     // gaiola de proteção
+    pincel.beginPath(); pincel.moveTo(x + 18, b - 28); pincel.lineTo(x + 26, b - 62); pincel.lineTo(x + 56, b - 62); pincel.lineTo(x + 62, b - 28); pincel.stroke();
+    pincel.fillStyle = "#fff7a0"; circulo(x + 78, b - 26, 3);
+    roda(x + 16, b - 13, 13); roda(x + 64, b - 13, 13);
+
+  } else if (i == 3) {                                                        // KOMBI
+    caixa(x, b - 40, 120, 28, matiz(cor, 0.25), matiz(cor, -0.3), 6);         // parte de baixo
+    caixa(x + 4, b - 64, 108, 28, "#ffffff", "#d3dce2", 9);                   // parte de cima
+    pincel.fillStyle = "#aad7f0";
+    for (var k = 0; k < 4; k++) pincel.fillRect(x + 10 + k * 24, b - 60, 20, 15);   // janelas
+    desenharPersonagem(x + 92, b - 53, p, 0.45);                              // motorista
+    pincel.fillStyle = "rgba(255,255,255,0.9)"; pincel.fillRect(x + 4, b - 36, 112, 3);
+    caixa(x + 112, b - 18, 12, 5, "#d7dde2", "#8a9199", 2);                   // parachoque
+    pincel.fillStyle = "#fff7a0"; circulo(x + 116, b - 30, 4);
+    pincel.fillStyle = "#ff2020"; pincel.fillRect(x, b - 30, 3, 6);
+    roda(x + 26, b - 11, 11); roda(x + 92, b - 11, 11);
+
+  } else if (i == 4) {                                                        // NAVE DA ALEGRIA
+    caixa(x, b - 34, 150, 22, matiz(cor, 0.3), matiz(cor, -0.15), 4);
+    caixa(x + 120, b - 58, 30, 46, matiz(cor, 0.3), matiz(cor, -0.15), 4);
+    caixa(x + 28, b - 58, 92, 4, "#ee3333", "#aa1111", 1);                    // teto aberto
+    caixa(x + 28, b - 58, 3, 24, "#4488dd", "#2a60b0", 0);
+    caixa(x + 74, b - 58, 3, 24, "#4488dd", "#2a60b0", 0);
+    caixa(x + 117, b - 58, 3, 24, "#33bb33", "#228822", 0);
+    caixa(x + 126, b - 54, 20, 22, "#2f5b80", "#16314a", 3);                  // vidro
+    desenharPersonagem(x + 137, b - 44, p, 0.7);
+    var cores = ["#ee3333", "#3377dd", "#22aa22", "#ff8800", "#aa33cc"];      // escada colorida
+    for (var c = 0; c < 5; c++) caixa(x + 2 + c * 5, b - 56, 4, 24, cores[c], matiz(cores[c], -0.3), 1);
+    texto("Nave da Alegria", x + 78, b - 23, 11, "#bb00bb");
+    pincel.fillStyle = "#fff7a0"; circulo(x + 148, b - 26, 3);
+    roda(x + 34, b - 11, 11); roda(x + 120, b - 11, 11);
+
+  } else if (i == 5) {                                                        // MOTO
+    roda(x + 13, b - 13, 13); roda(x + 49, b - 13, 13);
+    pincel.strokeStyle = matiz(cor, -0.2); pincel.lineWidth = 4; pincel.lineCap = "round";
+    pincel.beginPath(); pincel.moveTo(x + 13, b - 13); pincel.lineTo(x + 26, b - 28); pincel.lineTo(x + 42, b - 30);
+    pincel.moveTo(x + 44, b - 40); pincel.lineTo(x + 49, b - 13); pincel.stroke();            // quadro e garfo
+    pincel.lineCap = "butt";
+    pincel.fillStyle = "#aab0b8"; pincel.fillRect(x - 2, b - 18, 18, 3);                        // escapamento
+    caixa(x + 14, b - 34, 20, 5, "#2a2a30", "#000000", 2);                                      // banco
+    pincel.fillStyle = grad(x + 26, b - 40, 20, 12, matiz(cor, 0.3), matiz(cor, -0.3));         // tanque
+    pincel.beginPath(); pincel.ellipse(x + 36, b - 34, 10, 6, 0, 0, 6.2832); pincel.fill();
+    desenharPersonagem(x + 27, b - 56, p, 0.8);
+    pincel.strokeStyle = p.roupa; pincel.lineWidth = 4;                                         // braço
+    pincel.beginPath(); pincel.moveTo(x + 30, b - 46); pincel.lineTo(x + 41, b - 42); pincel.stroke();
+    pincel.strokeStyle = "#222"; pincel.lineWidth = 3;                                          // guidão
+    pincel.beginPath(); pincel.moveTo(x + 44, b - 40); pincel.lineTo(x + 38, b - 44); pincel.stroke();
+    pincel.fillStyle = "#fff7a0"; circulo(x + 52, b - 34, 3);
+
+  } else if (i == 6) {                                                        // ESPORTIVO
+    desenharPersonagem(x + 50, b - 48, p, 0.9);
+    pincel.fillStyle = grad(x, b - 34, 110, 18, matiz(cor, 0.3), matiz(cor, -0.3));
+    pincel.beginPath(); pincel.moveTo(x, b - 16); pincel.lineTo(x, b - 28); pincel.lineTo(x + 22, b - 32); pincel.lineTo(x + 62, b - 34);
+    pincel.lineTo(x + 98, b - 26); pincel.lineTo(x + 110, b - 22); pincel.lineTo(x + 110, b - 16); pincel.closePath(); pincel.fill();
+    pincel.fillStyle = "rgba(190,230,255,0.75)";                              // para-brisa inclinado
+    pincel.beginPath(); pincel.moveTo(x + 60, b - 34); pincel.lineTo(x + 68, b - 46); pincel.lineTo(x + 72, b - 46); pincel.lineTo(x + 82, b - 30); pincel.fill();
+    pincel.fillStyle = "rgba(255,255,255,0.85)"; pincel.fillRect(x + 6, b - 26, 70, 3);
+    pincel.fillStyle = "#222"; pincel.fillRect(x + 2, b - 44, 3, 14); pincel.fillRect(x + 10, b - 44, 3, 14);
+    caixa(x - 4, b - 47, 20, 4, "#222222", "#000000", 1);                     // aerofólio
+    pincel.fillStyle = "#fff7a0"; circulo(x + 104, b - 21, 3);
+    pincel.fillStyle = "#ff2020"; pincel.fillRect(x, b - 27, 3, 4);
+    roda(x + 22, b - 11, 11); roda(x + 88, b - 11, 11);
+
+  } else {                                                                    // TRATOR
+    desenharPersonagem(x + 40, b - 64, p, 0.9);
+    caixa(x + 26, b - 46, 26, 8, "#222222", "#000000", 2);                    // banco
+    pincel.strokeStyle = "#222"; pincel.lineWidth = 3;                        // cabine aberta
+    pincel.beginPath(); pincel.moveTo(x + 18, b - 46); pincel.lineTo(x + 18, b - 82); pincel.moveTo(x + 60, b - 46); pincel.lineTo(x + 60, b - 82); pincel.stroke();
+    caixa(x + 12, b - 87, 54, 5, "#333333", "#111111", 2);                    // teto
+    caixa(x + 30, b - 34, 90, 8, "#333333", "#111111", 1);                    // chassi
+    caixa(x + 56, b - 48, 66, 24, matiz(cor, 0.3), matiz(cor, -0.3), 5);      // capô
+    pincel.fillStyle = "#222"; pincel.fillRect(x + 116, b - 44, 6, 16);       // grade
+    caixa(x + 98, b - 72, 5, 26, "#666666", "#333333", 1);                    // escapamento
+    pincel.fillStyle = "#222"; pincel.fillRect(x + 96, b - 74, 9, 3);
+    pincel.fillStyle = "#fff7a0"; circulo(x + 120, b - 40, 3.5);
+    roda(x + 34, b - 19, 19); roda(x + 112, b - 12, 12);
+  }
+}
+
+// =====================================================================
+// 14. TELAS E BOTÕES
+// =====================================================================
+function desenharBotao(b) {
+  if (b.card) { desenharCard(b); return; }
+  var x = b.x - b.w / 2, y = b.y - b.h / 2;
+  pincel.fillStyle = "rgba(0,0,0,0.45)";                                      // sombra do botão
+  pincel.beginPath(); pincel.roundRect(x + 3, y + 4, b.w, b.h, 8); pincel.fill();
+  caixa(x, y, b.w, b.h, matiz(b.cor, 0.3), b.cor, 8);
+  texto(b.txt, b.x, b.y + 1, b.fonte, "#222222");
+  if (b.icone == "cheia") {                                                   // ícone de tela cheia (4 cantinhos)
+    pincel.strokeStyle = "#222222"; pincel.lineWidth = 3;
+    var cs = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+    for (var q = 0; q < 4; q++) {
+      var sx = cs[q][0], sy = cs[q][1];
+      pincel.beginPath(); pincel.moveTo(b.x + sx * 6, b.y + sy * 12); pincel.lineTo(b.x + sx * 12, b.y + sy * 12); pincel.lineTo(b.x + sx * 12, b.y + sy * 6); pincel.stroke();
+    }
+  }
+  if (b.corte) {                                                              // risco vermelho = som desligado
+    pincel.strokeStyle = "#dd2222"; pincel.lineWidth = 4;
+    pincel.beginPath(); pincel.moveTo(b.x - 14, b.y + 14); pincel.lineTo(b.x + 14, b.y - 14); pincel.stroke();
+  }
+}
+
+function barra(x, y, rotulo, frac, cor) {                                     // barrinha de atributo
+  texto(rotulo, x, y, 9, "#555555", "left");
+  pincel.fillStyle = "#d9d3c5"; pincel.fillRect(x + 30, y - 3, 80, 6);
+  pincel.fillStyle = cor; pincel.fillRect(x + 30, y - 3, 80 * Math.max(0.1, Math.min(1, frac)), 6);
+}
+
+function desenharCard(b) {                                                    // um item do mercado
+  var q = b.q, it = (q == 0 ? personagens : veiculos)[b.i];
+  var tem = possui(q, b.i), eq = ((q == 0 ? pSel : vSel) == b.i), pode = moedas >= it.preco;
+  var x = b.x - b.w / 2, y = b.y - b.h / 2;
+  pincel.fillStyle = "rgba(0,0,0,0.35)";
+  pincel.beginPath(); pincel.roundRect(x + 3, y + 4, b.w, b.h, 10); pincel.fill();
+  caixa(x, y, b.w, b.h, eq ? "#fff4c2" : "#f7f4ec", eq ? "#ffd75e" : "#d8d2c4", 10);
+  pincel.lineWidth = eq ? 4 : 2;
+  pincel.strokeStyle = eq ? "#e0a800" : (tem ? "#7bc47b" : "#b9b3a6");
+  pincel.beginPath(); pincel.roundRect(x, y, b.w, b.h, 10); pincel.stroke();
+
+  pincel.save();
+  if (!tem) pincel.globalAlpha = 0.6;
+  if (q == 0) desenharPersonagem(b.x, b.y - 22, it, 1.6);
+  else { pincel.translate(b.x, b.y - 2); pincel.scale(0.75, 0.75); desenharVeiculo(b.i, -it.larg / 2, 0, personagens[pSel]); }
+  pincel.restore();
+
+  if (!tem) {                                                                 // cadeadinho
+    var lx = x + b.w - 26, ly = y + 8;
+    pincel.fillStyle = "#555555"; pincel.fillRect(lx, ly + 8, 16, 12);
+    pincel.strokeStyle = "#555555"; pincel.lineWidth = 3;
+    pincel.beginPath(); pincel.arc(lx + 8, ly + 8, 5, Math.PI, 0); pincel.stroke();
+  }
+  texto(it.nome, b.x, b.y + 22, 16, "#2b2b2b");
+  if (q == 1) {
+    barra(b.x - 55, b.y + 37, "VEL", (it.vel - 4) / 8, "#e0602a");
+    barra(b.x - 55, b.y + 46, "LARG", (it.larg - 50) / 110, "#2a8fe0");
+  }
+  var sy = b.y + 58;
+  if (eq) texto("EQUIPADO", b.x, sy, 14, "#b07a00");
+  else if (tem) texto("USAR", b.x, sy, 14, "#2f8f2f");
+  else { icMoeda(b.x - 22, sy, 8); texto(String(it.preco), b.x - 8, sy, 15, pode ? "#2a7a2a" : "#c0392b", "left"); }
+}
+
+function painel(titulo, linhas, opacidade) {                                  // tela escura com título e textos
+  pincel.fillStyle = "rgba(0,0,0," + opacidade + ")";
+  pincel.fillRect(0, 0, W, H);
+  textoSombra(titulo, 400, 100, 46, "#ffcc00");
+  for (var i = 0; i < linhas.length; i++) texto(linhas[i], 400, 170 + i * 34, 24, "#ffffff", "center", true);
+}
+
+function desenharHUD() {                                                      // placar no topo
+  var f = fases[faseAtual];
+  pincel.fillStyle = "rgba(0,0,0,0.5)"; pincel.fillRect(0, 0, W, 52);
+  texto("Fase " + (faseAtual + 1) + "/" + fases.length, 14, 26, 18, "#ffffff", "left");
+  pincel.fillStyle = "#333333"; pincel.fillRect(112, 12, 150, 26);            // barra de chaves
+  pincel.fillStyle = grad(112, 12, 150, 26, "#ffe680", "#d49a00");
+  pincel.fillRect(112, 12, 150 * Math.min(1, chavesFase / f.meta), 26);
+  texto("Chaves " + chavesFase + "/" + f.meta, 187, 26, 14, "#000000");
+  texto("Pontos: " + pontos, 276, 26, 18, "#ffffff", "left");
+  for (var i = 0; i < VIDAS_MAX; i++) texto("♥", 412 + i * 26, 26, 24, i < vidas ? "#ff4d6d" : "#555555");
+  icMoeda(556, 26, 10); texto(String(moedas), 572, 26, 18, "#ffe27a", "left");
+}
+
+function desenharFundoLoja() {                                                // visual de barraquinha de mercado
+  pincel.fillStyle = grad(0, 0, W, H, "#3b2a4e", "#1f1630"); pincel.fillRect(0, 0, W, H);
+  for (var s = 0; s < 2; s++) {                                               // prateleiras de madeira
+    pincel.fillStyle = grad(0, 242 + s * 150, W, 9, "#a8743f", "#6a4524"); pincel.fillRect(20, 242 + s * 150, 760, 9);
+  }
+  for (var k = 0; k < 20; k++) {                                              // toldo listrado
+    pincel.fillStyle = (k % 2) ? "#ffffff" : "#d83a3a"; pincel.fillRect(k * 40, 0, 40, 14);
+    pincel.beginPath(); pincel.arc(k * 40 + 20, 14, 20, 0, Math.PI); pincel.fill();
+  }
+  textoSombra("MERCADO", 100, 64, 28, "#ffd75e");
+  icMoeda(668, 62, 12); texto(String(moedas), 686, 62, 22, "#ffe27a", "left");
+}
+
+// =====================================================================
+// 15. DESENHAR TUDO
+// =====================================================================
+function desenhar(t) {
+  var v = veiculos[vSel], p = personagens[pSel];
+  pincel.globalAlpha = 1;
+
+  if (estado == "loja") {
+    desenharFundoLoja();
+  } else if (estado == "menu") {
+    var tema = Math.floor(t / 6) % temas.length;                              // no menu os cenários se revezam
+    cenario(tema, t);
+    var mix = (t % 6) - 5;
+    if (mix > 0) { pincel.globalAlpha = mix; cenario((tema + 1) % temas.length, t); pincel.globalAlpha = 1; }
+    pincel.fillStyle = "rgba(0,0,0,0.4)"; pincel.fillRect(0, 0, W, H);
+    textoSombra("Piloto Pega-Chaves", 400, 50, 44, "#ffcc00");
+    desenharVeiculo(vSel, 400 - v.larg / 2, 172, p);
+    texto("PERSONAGEM", 400, 207, 14, "#dddddd");
+    textoSombra(p.nome, 400, 232, 28, "#ffffff");
+    texto("VEÍCULO", 400, 270, 14, "#dddddd");
+    textoSombra(v.nome, 400, 295, 28, "#ffffff");
+    icMoeda(34, 26, 11); texto(String(moedas), 52, 26, 20, "#ffe27a", "left");
+    texto("Teclado/controle: ← → veículo • ↑ ↓ personagem • ENTER joga • F tela cheia", 400, 437, 13, "#ffffff", "center", true);
+  } else {
+    cenario(faseAtual, t);                                                    // cenário da fase
+    if (fade > 0 && cenAnt >= 0) {                                            // o cenário antigo some aos poucos
+      pincel.globalAlpha = Math.min(1, fade); cenario(cenAnt, t); pincel.globalAlpha = 1;
+    }
+    pincel.save();
+    if (tremor > 0) pincel.translate((Math.random() - 0.5) * tremor, (Math.random() - 0.5) * tremor);
+    if (temas[faseAtual].farois) {                                            // faróis acesos em cenários escuros
+      var gx = pilotoX + v.larg;
+      var lg = pincel.createLinearGradient(gx, 0, gx + 190, 0);
+      lg.addColorStop(0, "rgba(255,244,180,0.35)"); lg.addColorStop(1, "rgba(255,244,180,0)");
+      pincel.fillStyle = lg;
+      pincel.beginPath(); pincel.moveTo(gx, CHAO - 28); pincel.lineTo(gx + 190, CHAO - 70); pincel.lineTo(gx + 190, CHAO + 4); pincel.lineTo(gx, CHAO - 20); pincel.fill();
+    }
+    for (var i = 0; i < itens.length; i++) {
+      var it = itens[i];
+      if (it.tipo == "chave") desenharChave(it.x, it.y, it.ouro);
+      else if (it.tipo == "moeda") desenharMoeda(it.x, it.y, it.grande, it.giro);
+      else desenharPedra(it.x, it.y, it.y / 40);
+    }
+    desenharVeiculo(vSel, pilotoX, CHAO, p);
+    for (var j = 0; j < efeitos.length; j++) texto(efeitos[j].txt, efeitos[j].x + 10, efeitos[j].y, 22, efeitos[j].cor);
+    pincel.restore();
+
+    if (evento && evento.tipo == "neblina") {                                 // neblina: só se vê perto do veículo
+      var cx = pilotoX + v.larg / 2;
+      var ng = pincel.createRadialGradient(cx, 340, 40, cx, 340, 260);
+      ng.addColorStop(0, "rgba(20,20,40,0)"); ng.addColorStop(1, "rgba(20,20,40,0.88)");
+      pincel.fillStyle = ng; pincel.fillRect(0, 0, W, H);
+    }
+    var vg = pincel.createRadialGradient(W / 2, H / 2, H * 0.5, W / 2, H / 2, W * 0.65);   // cantos levemente escuros
+    vg.addColorStop(0, "rgba(0,0,0,0)"); vg.addColorStop(1, "rgba(0,0,0,0.4)");
+    pincel.fillStyle = vg; pincel.fillRect(0, 0, W, H);
+    desenharHUD();
+    if (banner.resta > 0 && estado == "jogando") {
+      pincel.fillStyle = "rgba(0,0,0,0.45)"; pincel.fillRect(0, 70, W, 50);
+      textoSombra(banner.txt, 400, 95, 32, "#ffec4a");
+    }
+  }
+
+  var f = fases[faseAtual];
+  if (estado == "intro")   painel("FASE " + (faseAtual + 1), [f.nome, "Meta: pegar " + f.meta + " chaves", f.ev.length ? "Fique atento: podem surgir surpresas!" : "Pegue também as moedas!"], 0.5);
+  if (estado == "faseOk")  painel("FASE CONCLUÍDA!", ["Você pegou todas as chaves!", "Pontos: " + pontos + "  (+50 de bônus)", "Moedas: +" + (moedasFase + bonusMoedas) + "  (total " + moedas + ")"], 0.5);
+  if (estado == "fim")     painel("ACABARAM AS VIDAS", ["Calma! Você continua na fase " + (faseAtual + 1), "Pontos: " + pontos + "   Moedas da fase: " + moedasFase], 0.7);
+  if (estado == "vitoria") painel("VITÓRIA!", ["Você completou todas as " + fases.length + " fases!", "Pontos finais: " + pontos, "Moedas: " + moedas + " • visite o mercado!"], 0.7);
+  if (estado == "pausa")   painel("PAUSA", ["Respire um pouquinho!"], 0.7);
+
+  if (estado == "loja" && banner.resta > 0) {                                 // aviso de compra
+    pincel.fillStyle = "rgba(0,0,0,0.55)"; pincel.fillRect(150, 78, 500, 20);
+    texto(banner.txt, 400, 88, 15, "#ffe27a");
+  }
+  var lista = botoes();
+  for (var k = 0; k < lista.length; k++) desenharBotao(lista[k]);
+}
+
+// =====================================================================
+// 16. LOOP DO JOGO (repete o tempo todo)
+// =====================================================================
+var ultimo = performance.now();
+function jogo(agora) {
+  var dt = Math.min((agora - ultimo) / 16.667, 3);
+  if (!(dt >= 0)) dt = 1;
+  ultimo = agora;
+  animT = agora / 1000;
+  if (fade > 0) fade -= 0.012 * dt;            // o cenário novo aparece aos poucos
+  if (banner.resta > 0) banner.resta -= dt;
+  if (estado == "jogando") atualizar(dt);
+  desenhar(animT);
+  requestAnimationFrame(jogo);
+}
+requestAnimationFrame(jogo);
+</script>
+</body>
+</html>
